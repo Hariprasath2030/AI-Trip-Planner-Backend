@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, EmailStr, Field
 
+from app.schemas.profile import ProfileOut
+
 
 class SignUpRequest(BaseModel):
     email: EmailStr
@@ -22,15 +24,6 @@ class SessionTokens(BaseModel):
     access_token: str
     refresh_token: str
     expires_in: int
-
-
-class ProfileOut(BaseModel):
-    id: str
-    email: str | None = None
-    full_name: str | None = None
-    avatar_url: str | None = None
-    created_at: str | None = None
-    updated_at: str | None = None
 
 
 class AuthResponse(BaseModel):

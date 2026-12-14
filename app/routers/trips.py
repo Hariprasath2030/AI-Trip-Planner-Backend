@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import logging
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Response
+from postgrest.exceptions import APIError as PostgrestAPIError
 
 from app.core.database import get_user_client
 from app.core.deps import verify_access_token
 from app.core.errors import APIError
+from app.core.trip_access import (
+    get_accessible_trip,
+    get_owned_trip,
+    require_trip_permission,
+)
 from app.schemas.trips import (
     ItineraryItemCreate,
     ItineraryItemOut,
@@ -17,40 +24,67 @@ from app.schemas.trips import (
 )
 
 router = APIRouter(prefix="/api/trips", tags=["trips"])
+logger = logging.getLogger("trip-planner")
 
 
 def _clean(params: dict) -> dict:
     return {key: value for key, value in params.items() if value is not None}
 
 
-def _get_owned_trip(trip_id: UUID, claims: dict) -> dict:
-    supabase = get_user_client(claims["token"])
-    user_id = claims["sub"]
-    response = (
-        supabase.table("trips")
-        .select("*")
-        .eq("id", str(trip_id))
-        .eq("user_id", user_id)
-        .execute()
-    )
-    rows = response.data or []
-    if not rows:
-        raise APIError("Trip not found", 404)
-    return rows[0]
-
-
 @router.get("", response_model=list[TripOut])
 def list_trips(claims: dict = Depends(verify_access_token)) -> list[TripOut]:
     supabase = get_user_client(claims["token"])
     user_id = claims["sub"]
-    response = (
+    owned_response = (
         supabase.table("trips")
         .select("*")
         .eq("user_id", user_id)
         .order("created_at", desc=True)
         .execute()
     )
-    return [TripOut(**row) for row in (response.data or [])]
+    trips_by_id = {row["id"]: row for row in (owned_response.data or [])}
+    membership_rows = []
+    try:
+        memberships = (
+            supabase.table("trip_memberships")
+            .select("trip_id")
+            .eq("user_id", user_id)
+            .execute()
+        )
+        membership_rows = memberships.data or []
+    except PostgrestAPIError as err:
+        if (
+            err.code != "PGRST205"
+            or "trip_memberships" not in (err.message or "")
+        ):
+            raise
+        logger.warning(
+            "Family-sharing schema is unavailable; returning owned trips only. "
+            "Apply the family-sharing migration and reload the Supabase schema cache."
+        )
+    shared_ids = [
+        row["trip_id"]
+        for row in membership_rows
+        if row["trip_id"] not in trips_by_id
+    ]
+    if shared_ids:
+        shared_response = (
+            supabase.table("trips")
+            .select("*")
+            .in_("id", shared_ids)
+            .execute()
+        )
+        trips_by_id.update(
+            {row["id"]: row for row in (shared_response.data or [])}
+        )
+    return [
+        TripOut(**row)
+        for row in sorted(
+            trips_by_id.values(),
+            key=lambda trip: trip.get("created_at") or "",
+            reverse=True,
+        )
+    ]
 
 
 @router.post("", response_model=TripOut, status_code=201)
@@ -69,7 +103,8 @@ def create_trip(
 
 @router.get("/{trip_id}", response_model=TripOut)
 def get_trip(trip_id: UUID, claims: dict = Depends(verify_access_token)) -> TripOut:
-    return TripOut(**_get_owned_trip(trip_id, claims))
+    require_trip_permission(trip_id, claims, "can_view_trip")
+    return TripOut(**get_accessible_trip(trip_id, claims))
 
 
 @router.patch("/{trip_id}", response_model=TripOut)
@@ -78,17 +113,15 @@ def update_trip(
     payload: TripUpdate,
     claims: dict = Depends(verify_access_token),
 ) -> TripOut:
-    supabase = get_user_client(claims["token"])
-    user_id = claims["sub"]
     updates = _clean(payload.model_dump(mode="json", exclude_unset=True))
     if not updates:
         raise APIError("No fields to update", 400)
-    _get_owned_trip(trip_id, claims)  # 404 when missing or not owned
+    require_trip_permission(trip_id, claims, "can_edit_trip")
+    supabase = get_user_client(claims["token"])
     response = (
         supabase.table("trips")
         .update(updates)
         .eq("id", str(trip_id))
-        .eq("user_id", user_id)
         .execute()
     )
     if not response.data:
@@ -102,7 +135,7 @@ def delete_trip(
 ) -> Response:
     supabase = get_user_client(claims["token"])
     user_id = claims["sub"]
-    _get_owned_trip(trip_id, claims)  # 404 when missing or not owned
+    get_owned_trip(trip_id, claims)  # 404 when missing or not owned
     supabase.table("trips").delete().eq("id", str(trip_id)).eq("user_id", user_id).execute()
     return Response(status_code=204)
 
@@ -111,9 +144,8 @@ def delete_trip(
 def list_itinerary(
     trip_id: UUID, claims: dict = Depends(verify_access_token)
 ) -> list[ItineraryItemOut]:
-    _get_owned_trip(trip_id, claims)  # 404 when missing or not owned
+    require_trip_permission(trip_id, claims, "can_view_itinerary")
     supabase = get_user_client(claims["token"])
-    user_id = claims["sub"]
     response = (
         supabase.table("trip_itinerary_items")
         .select("*")
@@ -131,9 +163,8 @@ def create_itinerary_item(
     payload: ItineraryItemCreate,
     claims: dict = Depends(verify_access_token),
 ) -> ItineraryItemOut:
-    _get_owned_trip(trip_id, claims)  # 404 when missing or not owned
+    require_trip_permission(trip_id, claims, "can_edit_itinerary")
     supabase = get_user_client(claims["token"])
-    user_id = claims["sub"]
     row = payload.model_dump(mode="json")
     row["trip_id"] = str(trip_id)
     response = supabase.table("trip_itinerary_items").insert(row).execute()
@@ -149,9 +180,8 @@ def update_itinerary_item(
     payload: ItineraryItemUpdate,
     claims: dict = Depends(verify_access_token),
 ) -> ItineraryItemOut:
-    _get_owned_trip(trip_id, claims)  # 404 when missing or not owned
+    require_trip_permission(trip_id, claims, "can_edit_itinerary")
     supabase = get_user_client(claims["token"])
-    user_id = claims["sub"]
     updates = _clean(payload.model_dump(mode="json", exclude_unset=True))
     if not updates:
         raise APIError("No fields to update", 400)
@@ -173,9 +203,8 @@ def delete_itinerary_item(
     item_id: UUID,
     claims: dict = Depends(verify_access_token),
 ) -> Response:
-    _get_owned_trip(trip_id, claims)  # 404 when missing or not owned
+    require_trip_permission(trip_id, claims, "can_edit_itinerary")
     supabase = get_user_client(claims["token"])
-    user_id = claims["sub"]
     supabase.table("trip_itinerary_items").delete().eq("id", str(item_id)).eq(
         "trip_id", str(trip_id)
     ).execute()

@@ -15,6 +15,9 @@ class Settings:
     supabase_anon_key: str = os.getenv("SUPABASE_ANON_KEY", "")
     supabase_service_role_key: str = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
     supabase_jwt_secret: str = os.getenv("SUPABASE_JWT_SECRET", "")
+    ai_api_base_url: str = os.getenv("AI_API_BASE_URL", "")
+    ai_api_key: str = os.getenv("AI_API_KEY", "")
+    ai_model: str = os.getenv("AI_MODEL", "")
 
     # Comma-separated list of allowed CORS origins.
     allowed_origins: list[str] = [

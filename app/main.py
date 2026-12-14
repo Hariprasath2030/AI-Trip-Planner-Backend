@@ -13,7 +13,15 @@ from app.core.errors import (
     error_response,
     unhandled_error_handler,
 )
-from app.routers import auth, health, trips
+from app.routers import (
+    ai_agent,
+    auth,
+    health,
+    profile,
+    trip_details,
+    trip_sharing,
+    trips,
+)
 
 logging.basicConfig(level=logging.INFO)
 
@@ -42,4 +50,8 @@ app.add_exception_handler(Exception, unhandled_error_handler)
 
 app.include_router(health.router)
 app.include_router(auth.router)
+app.include_router(profile.router)
 app.include_router(trips.router)
+app.include_router(trip_details.router)
+app.include_router(ai_agent.router)
+app.include_router(trip_sharing.router)
